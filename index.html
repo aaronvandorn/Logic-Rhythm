@@ -332,6 +332,38 @@ body.simplified-mode .track-row{grid-template-columns:172px 176px 1fr 70px;}
   content:''; position:absolute; inset:-2px -1px; border:1px solid var(--label); border-radius:2px; opacity:.55;
 }
 .trace-label{font-size:7.5px; letter-spacing:1px; color:var(--label-dim); text-transform:uppercase; width:14px;}
+/* ---------- per-step probability row: a fourth row under each voice's output. Each cell is a
+   little level meter (20–100%) for "how likely is this step to actually play, IF the gate
+   fires here". Drag up/down to set, sweep sideways to paint, click to step down 100→80→…→20,
+   wheel to fine-tune, right-click to reset to 100. ---------- */
+.trace-prob .cell{height:14px; cursor:ns-resize; overflow:hidden; touch-action:none;}
+.trace-prob .cell .pfill{position:absolute; left:0; right:0; bottom:0; background:var(--cyan); opacity:.28; pointer-events:none;}
+.trace-prob .cell.gated .pfill{opacity:.8;}
+.trace-prob .cell.full .pfill{opacity:.14;}
+.trace-prob .cell.full.gated .pfill{opacity:.4;}
+.trace-prob .cell:hover{outline:1px solid var(--cyan); outline-offset:0;}
+.trace-label.prob-label{color:var(--cyan);}
+/* output cells that only play some of the time are drawn partly transparent (opacity set inline
+   from the step's probability); a hit the dice skipped on its last pass is dimmed further */
+.trace-out .cell.lit.skipped{opacity:.18 !important;}
+/* ---------- chance module — global controls for the probability layer ---------- */
+.chance-module{
+  background:var(--panel); border:1px solid var(--cyan); border-radius:5px;
+  padding:8px 14px; display:flex; align-items:center; gap:12px; flex-wrap:wrap;
+}
+.chance-module .clock-name{color:var(--cyan); font-weight:700;}
+.chance-module input[type=range]{accent-color:var(--cyan); width:110px;}
+.chance-module .chanceVal{font-family:'Space Mono',monospace; font-size:11px; min-width:34px; color:var(--label);}
+.chance-btn{
+  background:var(--panel2); border:1px solid var(--line); color:var(--label-dim); border-radius:3px;
+  font-family:'Space Mono',monospace; font-size:10px; padding:4px 8px; cursor:pointer; letter-spacing:.5px;
+}
+.chance-btn:hover{color:var(--label); border-color:var(--label-dim);}
+.chance-btn.on{background:var(--cyan); color:var(--ink); border-color:var(--cyan);}
+.probShape{
+  flex:1; min-width:0; font-size:10px; padding:2px 3px; background:var(--panel2); color:var(--label);
+  border:1px solid var(--line); border-radius:3px; font-family:'Space Mono',monospace;
+}
 
 .vol-wrap{display:flex; align-items:center; gap:6px;}
 .vol-wrap input{width:100%;}
@@ -424,6 +456,19 @@ body.simplified-mode .track-row{grid-template-columns:172px 176px 1fr 70px;}
     </div>
     <div class="accent-hint">A single dedicated clock, separate from the bank above — never selectable as a track's A/B input.<br>
     Set it to the beat you want emphasized, then flip a voice's <b style="color:var(--violet)">A</b> flag (next to its Mute/Solo) to accent it there.</div>
+  </div>
+
+  <div class="accent-row">
+    <div class="chance-module" id="chanceModule">
+      <div class="clock-name">CHANCE</div>
+      <input type="range" id="chanceDepthSlider" min="0" max="100" value="100" title="How strongly the per-step probabilities apply — 0% plays every gated hit as if all steps were 100%, 100% uses the probabilities exactly as set">
+      <span class="chanceVal" id="chanceDepthVal">100%</span>
+      <button class="chance-btn" id="chanceLockBtn" title="Freeze the dice: the next pass is remembered and repeats exactly, bar after bar, until you unlock or reroll">LOCK</button>
+      <button class="chance-btn" id="chanceRerollBtn" title="Throw away the remembered dice rolls — with Lock on, the next bar is captured fresh">REROLL</button>
+      <button class="chance-btn on" id="chanceVelBtn" title="Less likely steps also play softer, so chance hits read as ghost notes instead of mistakes">P→VEL</button>
+    </div>
+    <div class="accent-hint">Each voice's <b style="color:var(--cyan)">%</b> row sets how likely a gated hit is to actually play (20–100%).<br>
+    Drag a cell up/down to set it, sweep sideways to paint, click to step it down, right-click to reset to 100%.</div>
   </div>
 
   <div class="matrix" id="matrix"></div>
@@ -2286,6 +2331,93 @@ function accentPulse(stepIdx){
   return (stepIdx % d) === (accentClock.offset % d);
 }
 
+/* ================= probability layer =================
+   Sits AFTER the logic: the clocks and gate still decide which steps fire; each step's
+   probability (20–100%) then decides whether that gated hit actually plays on this pass.
+   tr.prob is one value per step of the current grid, default 100 (always plays — so old
+   patterns sound exactly as they did). Changing the grid size stretches/squeezes the array
+   by index mapping rather than resetting it. */
+const PROB_MIN = 20, PROB_MAX = 100;
+let probDepth = 100;  // global 0–100: how strongly probabilities apply (0 = ignore them all)
+let probVel = true;   // less-likely hits also play softer
+let probLock = false; // repeat the remembered dice rolls instead of throwing new ones
+let lastRolls = {};   // trackId -> [random number per step] from the most recent pass
+let lockedRolls = {}; // trackId -> [random number per step] reused while locked
+let lastOutcome = {}; // trackId -> [true/false per step] did the gated hit play last pass
+function clampProb(v){ return Math.max(PROB_MIN, Math.min(PROB_MAX, Math.round(v/5)*5)); }
+function ensureProb(tr){
+  if(!Array.isArray(tr.prob) || !tr.prob.length){ tr.prob = new Array(steps).fill(100); return; }
+  if(tr.prob.length !== steps){
+    const old = tr.prob;
+    tr.prob = Array.from({length:steps}, (_,s)=> clampProb(old[Math.floor(s*old.length/steps)] ?? 100));
+  }
+}
+function effectiveProb(tr, stepIdx){
+  ensureProb(tr);
+  const p = (tr.prob[stepIdx] ?? 100)/100;
+  return 1 - (1-p)*(probDepth/100);
+}
+// one roll per gated hit; the raw random number is what gets locked, so with Lock on you can
+// still move a step's probability and hear the same dice compared against the new threshold
+function rollHit(tr, stepIdx){
+  const p = effectiveProb(tr, stepIdx);
+  let r;
+  const lk = lockedRolls[tr.id] || (lockedRolls[tr.id]=[]);
+  if(probLock && lk[stepIdx]!==undefined) r = lk[stepIdx];
+  else { r = Math.random(); if(probLock) lk[stepIdx]=r; }
+  (lastRolls[tr.id] || (lastRolls[tr.id]=[]))[stepIdx] = r;
+  const hit = p>=1 || r < p;
+  (lastOutcome[tr.id] || (lastOutcome[tr.id]=[]))[stepIdx] = hit;
+  return {hit, p};
+}
+/* Starting shapes for a voice's % row. All stay inside 20–100. "Groove" follows metric
+   weight: bar downbeat and beats certain, 8th offbeats likely, 16ths loose, with the last
+   beat of the bar pushed a little higher so turnarounds happen naturally. */
+function probShapeValues(shape){
+  const spb = stepsPerBeat(), spBar = stepsPerBar();
+  return Array.from({length:steps}, (_,s)=>{
+    const pos = s % spb, inBar = s % spBar, lastBeat = inBar >= spBar - spb;
+    switch(shape){
+      case 'flat': return 100;
+      case 'ghost': return 35;
+      case 'random': return clampProb(PROB_MIN + Math.random()*(PROB_MAX-PROB_MIN));
+      case 'build': return clampProb(PROB_MIN + (PROB_MAX-PROB_MIN) * (inBar/(spBar-1)));
+      case 'offbeat': return pos===0 ? 40 : 90;
+      case 'groove': default: {
+        let v;
+        if(inBar===0) v=100;
+        else if(pos===0) v=95;
+        else if(spb===4 && pos===2) v=75;
+        else v = 40;
+        if(lastBeat && pos!==0) v += 15;
+        return clampProb(v);
+      }
+    }
+  });
+}
+function applyProbShape(tr, shape){
+  tr.prob = probShapeValues(shape);
+  delete lockedRolls[tr.id];
+  renderProbCells(tr);
+}
+function setProbDepth(v){
+  probDepth = Math.max(0, Math.min(100, Math.round(v)));
+  const s=document.getElementById('chanceDepthSlider'); if(s && +s.value!==probDepth) s.value=probDepth;
+  const l=document.getElementById('chanceDepthVal'); if(l) l.textContent=probDepth+'%';
+}
+function setProbLock(on){
+  probLock = !!on;
+  if(probLock) lockedRolls = JSON.parse(JSON.stringify(lastRolls)); // freeze what just played
+  const b=document.getElementById('chanceLockBtn'); if(b) b.classList.toggle('on', probLock);
+}
+function rerollProb(){
+  lockedRolls = {};
+}
+function setProbVel(on){
+  probVel = !!on;
+  const b=document.getElementById('chanceVelBtn'); if(b) b.classList.toggle('on', probVel);
+}
+
 let steps = 16;
 let meterKey = '4-straight'; // always kept in sync with steps — see METER_DEFS above
 let bpm = 120;
@@ -2425,7 +2557,7 @@ function captureRackState(){
     clocks: JSON.parse(JSON.stringify(clocks)),
     tracks: JSON.parse(JSON.stringify(tracks)),
     accentClock: JSON.parse(JSON.stringify(accentClock)),
-    steps, meterKey, bpm, swingPct, lfoEnabled, lfoPeriod, lfoDepth,
+    steps, meterKey, bpm, swingPct, lfoEnabled, lfoPeriod, lfoDepth, probDepth, probVel,
   };
 }
 /* Swap the whole rack to a saved pattern's state. If retimeAtStep is given (the absolute
@@ -2449,6 +2581,9 @@ function applyPatternState(state, retimeAtStep){
   setLfoPeriod(state.lfoPeriod);
   setLfoDepth(state.lfoDepth);
   setLfoEnabled(state.lfoEnabled);
+  setProbDepth(state.probDepth===undefined ? 100 : state.probDepth);
+  setProbVel(state.probVel===undefined ? true : state.probVel);
+  lockedRolls = {}; lastOutcome = {};
   if(oldBeat!==null){ stepOriginBeat = oldBeat - retimeAtStep/stepsPerBeat(); } // keep that step on the same beat if the grid changed
   renderClockBank();
   renderMatrix();
@@ -3609,8 +3744,11 @@ function scheduler(){
       if(!out) return;
       const audible = !tr.mute && (!anySolo || tr.solo);
       if(!audible) return;
+      // probability layer: the gate fired, now the dice decide whether this pass plays it
+      const roll = rollHit(tr, stepIdx);
+      if(!roll.hit) return;
       const trackSwingSec = (stepIdx%2===1) ? (effectiveTrackSwing(tr,tIdx)/100)*stepDur*0.6 : 0;
-      const vel = effectiveTrackVelocity(tr,tIdx);
+      const vel = effectiveTrackVelocity(tr,tIdx) * ((probVel && roll.p<1) ? (0.55 + 0.45*roll.p) : 1);
       const accented = tr.accent && accentPulse(stepIdx);
       const finalVel = tr.accent ? (accented ? Math.min(1.5, vel*ACCENT_BOOST) : vel*ACCENT_DUCK) : vel;
       const voiceDef = resolveVoice(tr.voice) || resolveVoice(LEGACY_VOICE_MAP[tr.id]) || VOICE_DEFS.kick;
@@ -3668,6 +3806,7 @@ function stopPlayback(){
   timerID=null;
   clearCursors();
   document.querySelectorAll('.clock-led,.out-led').forEach(el=>el.classList.remove('lit'));
+  document.querySelectorAll('.cell.skipped').forEach(el=>el.classList.remove('skipped'));
 }
 function clearCursors(){
   document.querySelectorAll('.cell.cursor').forEach(el=>el.classList.remove('cursor'));
@@ -3693,7 +3832,12 @@ function drawLoop(){
       const rowO = document.getElementById('traceOut-'+tr.id);
       if(rowA && rowA.children[mark.step]) rowA.children[mark.step].classList.add('cursor');
       if(rowB && rowB.children[mark.step]) rowB.children[mark.step].classList.add('cursor');
-      if(rowO && rowO.children[mark.step]) rowO.children[mark.step].classList.add('cursor');
+      if(rowO && rowO.children[mark.step]){
+        rowO.children[mark.step].classList.add('cursor');
+        // show the dice result: a gated hit the probability skipped this pass stays dimmed
+        const oc = lastOutcome[tr.id];
+        rowO.children[mark.step].classList.toggle('skipped', !!out && !!oc && oc[mark.step]===false);
+      }
       const led = document.getElementById('outLed-'+tr.id);
       if(led){ led.classList.toggle('lit', out); }
     });
@@ -3943,6 +4087,18 @@ function renderMatrix(){
           <span class="nudgeVal" id="nudgeVal-${tr.id}">${tr.nudge||0}</span>
           <button class="stepbtn nudgeBtn" data-t="${tr.id}" data-d="1" title="Shift this voice's hits later — the clock/gate logic that decides which steps fire never changes">+</button>
         </div>
+        <div class="mod-row">
+          <span class="mod-label">PRB</span>
+          <select class="probShape" data-t="${tr.id}" title="Fill this voice's % row with a starting shape — then tweak individual steps by hand">
+            <option value="">shape…</option>
+            <option value="flat">Flat 100%</option>
+            <option value="groove">Groove (beats sure, 16ths loose)</option>
+            <option value="offbeat">Offbeat (beats loose)</option>
+            <option value="ghost">Ghost (all 35%)</option>
+            <option value="build">Build (rises to bar end)</option>
+            <option value="random">Random</option>
+          </select>
+        </div>
       </div>
       <div class="trace-stack">
         <div style="display:flex;align-items:center;gap:4px;">
@@ -3956,6 +4112,10 @@ function renderMatrix(){
         <div style="display:flex;align-items:center;gap:4px;">
           <div class="trace-label mono" style="color:var(--amber);">=</div>
           <div class="trace trace-out" id="traceOut-${tr.id}" style="grid-template-columns:repeat(${steps},1fr); flex:1;"></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <div class="trace-label mono prob-label" title="Per-step probability: how likely a gated hit is to play">%</div>
+          <div class="trace trace-prob" id="traceProb-${tr.id}" data-t="${tr.id}" style="grid-template-columns:repeat(${steps},1fr); flex:1;"></div>
         </div>
       </div>
       <div class="vol-wrap">
@@ -4009,6 +4169,12 @@ function renderMatrix(){
     if(e.target.dataset.mod==='velocity'){ tr.velocityLfo=!tr.velocityLfo; e.target.classList.toggle('active', tr.velocityLfo); updateModSliderMode(tr,'velocity'); }
     else { tr.swingLfo=!tr.swingLfo; e.target.classList.toggle('active', tr.swingLfo); updateModSliderMode(tr,'swing'); }
   }));
+  el.querySelectorAll('.probShape').forEach(s=>s.addEventListener('change',e=>{
+    const tr = tracks.find(t=>t.id===e.target.dataset.t);
+    if(e.target.value) applyProbShape(tr, e.target.value);
+    e.target.value = ''; // it's a one-shot "fill with…" menu, not a mode
+  }));
+  el.querySelectorAll('.trace-prob').forEach(pEl=>attachProbEditing(pEl));
   el.querySelectorAll('.nudgeBtn').forEach(b=>b.addEventListener('click',e=>{
     const tr = tracks.find(t=>t.id===e.target.dataset.t);
     setTrackNudge(tr, +e.target.dataset.d);
@@ -4060,8 +4226,106 @@ function renderTrackCells(tr){
     const co=document.createElement('div'); co.className='cell'+(out?' lit':'')+(isAccentStep?' accent-mark':'')+(accented?' accented':'')+beatCls;
     aEl.appendChild(ca); bEl.appendChild(cb); oEl.appendChild(co);
   }
+  renderProbCells(tr);
+}
+/* The % row has its own builder so dragging a probability never has to rebuild the A/B/OUT
+   rows (or vice versa). paintProbCell updates one step in place — the prob cell's fill, its
+   tooltip, and the matching OUT cell's transparency — which keeps dragging smooth. */
+function renderProbCells(tr){
+  const pEl=document.getElementById('traceProb-'+tr.id);
+  if(!pEl) return;
+  ensureProb(tr);
+  pEl.innerHTML='';
+  const spb = stepsPerBeat(), spBar = stepsPerBar();
+  for(let s=0;s<steps;s++){
+    const beatCls = (s % spBar === 0) ? ' bar-start' : (s % spb === 0) ? ' beat-start' : '';
+    const c=document.createElement('div'); c.className='cell'+beatCls; c.dataset.s=s;
+    const f=document.createElement('div'); f.className='pfill'; c.appendChild(f);
+    pEl.appendChild(c);
+    paintProbCell(tr,s);
+  }
+}
+function paintProbCell(tr, s){
+  const pEl=document.getElementById('traceProb-'+tr.id), oEl=document.getElementById('traceOut-'+tr.id);
+  const v = tr.prob[s];
+  const gated = effectiveOut(tr,s);
+  if(pEl && pEl.children[s]){
+    const c=pEl.children[s];
+    c.firstChild.style.height = v+'%';
+    c.classList.toggle('full', v>=100);
+    c.classList.toggle('gated', !!gated);
+    c.title = `Step ${s+1}: ${v}%`+(gated?'':' (gate doesn\u2019t fire here yet)');
+  }
+  if(oEl && oEl.children[s]){
+    oEl.children[s].style.opacity = (gated && v<100) ? (0.35 + 0.65*v/100).toFixed(2) : '';
+    oEl.children[s].classList.remove('skipped');
+  }
 }
 function renderAllTrackCells(){ tracks.forEach(renderTrackCells); }
+
+/* Editing the % row. Listeners live on the row container (not the cells), so they survive
+   renderProbCells rebuilding the cells underneath. Gestures:
+   - press and drag up/down: set the pressed step (2px per 1%, snapped to 5%)
+   - keep dragging sideways: paint that same value across every step you pass over
+   - click without dragging: step the value down 100 → 80 → 60 → 40 → 20 → back to 100
+   - mouse wheel: ±5%
+   - right-click: reset that step to 100% */
+const PROB_CYCLE = [100,80,60,40,20];
+function setStepProb(tr, s, v){
+  ensureProb(tr);
+  const nv = clampProb(v);
+  if(tr.prob[s]===nv) return;
+  tr.prob[s] = nv;
+  paintProbCell(tr, s);
+}
+function attachProbEditing(pEl){
+  const trOf = ()=> tracks.find(t=>t.id===pEl.dataset.t);
+  const cellAt = (x,y)=>{ const n=document.elementFromPoint(x,y); const c=n&&n.closest?n.closest('.cell'):null; return (c && c.parentElement===pEl) ? c : null; };
+  pEl.addEventListener('pointerdown', e=>{
+    if(e.button!==0) return;
+    const cell = e.target.closest('.cell'); const tr = trOf();
+    if(!cell || !tr) return;
+    e.preventDefault();
+    ensureProb(tr);
+    const s0 = +cell.dataset.s, start = tr.prob[s0], y0 = e.clientY, x0 = e.clientX;
+    let dragged = false, value = start;
+    try{ pEl.setPointerCapture(e.pointerId); }catch(_){}
+    const move = ev=>{
+      if(!dragged && Math.abs(ev.clientY-y0) < 3 && Math.abs(ev.clientX-x0) < 3) return;
+      dragged = true;
+      value = clampProb(start + (y0 - ev.clientY)/2);
+      setStepProb(tr, s0, value);
+      const over = cellAt(ev.clientX, ev.clientY);
+      if(over) setStepProb(tr, +over.dataset.s, value);
+    };
+    const up = ()=>{
+      pEl.removeEventListener('pointermove', move);
+      pEl.removeEventListener('pointerup', up);
+      pEl.removeEventListener('pointercancel', up);
+      if(!dragged){
+        const i = PROB_CYCLE.indexOf(start);
+        const next = i<0 ? PROB_CYCLE.find(v=>v<start) ?? 100 : PROB_CYCLE[(i+1)%PROB_CYCLE.length];
+        setStepProb(tr, s0, next);
+      }
+    };
+    pEl.addEventListener('pointermove', move);
+    pEl.addEventListener('pointerup', up);
+    pEl.addEventListener('pointercancel', up);
+  });
+  pEl.addEventListener('wheel', e=>{
+    const cell = e.target.closest('.cell'); const tr = trOf();
+    if(!cell || !tr) return;
+    e.preventDefault();
+    ensureProb(tr);
+    setStepProb(tr, +cell.dataset.s, tr.prob[+cell.dataset.s] + (e.deltaY<0 ? 5 : -5));
+  }, {passive:false});
+  pEl.addEventListener('contextmenu', e=>{
+    const cell = e.target.closest('.cell'); const tr = trOf();
+    if(!cell || !tr) return;
+    e.preventDefault();
+    setStepProb(tr, +cell.dataset.s, 100);
+  });
+}
 
 /* ================= shared setters =================
    Every control funnels through one of these, whether it was moved by the mouse, by MIDI,
@@ -4158,6 +4422,7 @@ let midiMap = {
   clockDiv:[16,20,24,28,46,50],
   clockOff:[17,21,25,29,47,51],
   trackVol:[19,23,27,31,49,53,57],
+  chanceDepth:null, chanceLock:null, chanceReroll:null, // unmapped — bind with Learn
   accentDiv:null, accentOff:null, // unmapped — every knob on a stock MIDImix is already spoken for; bind these with Learn
 };
 
@@ -4180,6 +4445,9 @@ function midiRows(){
     {path:'lfoEnable', label:'LFO On / Off'},
     {path:'accentDiv', label:'Accent Clock — Division'},
     {path:'accentOff', label:'Accent Clock — Offset'},
+    {path:'chanceDepth', label:'Chance — Depth'},
+    {path:'chanceLock', label:'Chance — Lock On / Off'},
+    {path:'chanceReroll', label:'Chance — Reroll'},
   ];
   clocks.forEach((c,i)=>{
     rows.push({path:'clockDiv', idx:i, label:`Clock ${clockLabel(i)} — Division`});
@@ -4207,6 +4475,9 @@ function rebuildCCHandlers(){
   midiMap.trackVol.forEach((cc,idx)=>{ const tr=tracks[idx]; if(tr) set(cc, v=> setTrackVolume(tr.id,(v/127)*100)); });
   set(midiMap.accentDiv, v=> setAccentDivision(1+(v/127)*15));
   set(midiMap.accentOff, v=> setAccentOffset((v/127)*Math.max(0,accentClock.division-1)));
+  set(midiMap.chanceDepth, v=> setProbDepth((v/127)*100));
+  set(midiMap.chanceLock, v=> setProbLock(v>=64));
+  set(midiMap.chanceReroll, v=> edgeTrigger('reroll',v,rerollProb));
 }
 rebuildCCHandlers();
 
@@ -4412,6 +4683,10 @@ document.getElementById('stepsSelect').addEventListener('change', e=>{
   renderMatrix();
 });
 document.getElementById('swingSlider').addEventListener('input', e=> setSwing(+e.target.value));
+document.getElementById('chanceDepthSlider').addEventListener('input', e=> setProbDepth(+e.target.value));
+document.getElementById('chanceLockBtn').addEventListener('click', ()=> setProbLock(!probLock));
+document.getElementById('chanceRerollBtn').addEventListener('click', rerollProb);
+document.getElementById('chanceVelBtn').addEventListener('click', ()=> setProbVel(!probVel));
 document.getElementById('masterVol').addEventListener('input', e=> setMasterVol(+e.target.value));
 document.getElementById('lfoBtn').addEventListener('click', ()=> setLfoEnabled(!lfoEnabled));
 document.getElementById('lfoPeriodSlider').addEventListener('input', e=> setLfoPeriod(+e.target.value));

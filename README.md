@@ -28,6 +28,16 @@ I think that's the most of it.  I am really interested to hear what people think
 
 Thanks for checking it out! -- Aaron
 
+## Probability (Chance)
+
+Each voice has a fourth row under its A/B/output rows, marked **%**. Every step has a probability from 20% to 100% (default 100%, so existing patterns sound exactly as before). The clocks and gate still decide which steps fire; the probability then decides whether that gated hit actually plays on each pass.
+
+- **Editing a step:** drag up/down to set it, keep dragging sideways to paint the same value across steps, click to step it down (100 → 80 → 60 → 40 → 20 → 100), use the mouse wheel for ±5%, right-click to reset to 100%.
+- **PRB shapes** (in each voice's mod panel) fill the row with a starting point: Flat, Groove (beats certain, 8ths likely, 16ths loose, a little push at the bar end), Offbeat, Ghost (35%), Build (rises across the bar), and Random.
+- **CHANCE module:** *Depth* scales every probability at once (0% = play every gated hit, 100% = as set). *Lock* freezes the dice so the last pass repeats exactly; *Reroll* throws new dice. *P→VEL* makes less-likely hits play softer so they read as ghost notes.
+- Output cells that only play some of the time are drawn partly transparent, and a hit the dice skipped on its last pass is dimmed while playing.
+- Chance Depth, Lock and Reroll are MIDI-learnable from the MIDI MAP tab. Probabilities are saved with patterns.
+
 ## Percussion kit
 
 Alongside the drum kit there's a second set of synthesized sounds: traditional hand drums, bells, wood and shakers (conga, tumba, conga slap, bongos, djembe bass and tone, surdo, talking drum, tabla, timbale, cowbell, agogo, triangle, clave, woodblock, shaker, cabasa, tambourine, guiro). Every slot's sound dropdown lists them under **Percussion**.
